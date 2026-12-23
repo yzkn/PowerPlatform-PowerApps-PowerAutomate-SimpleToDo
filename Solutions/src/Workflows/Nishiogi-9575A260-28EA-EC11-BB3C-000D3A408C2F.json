@@ -1,0 +1,274 @@
+{
+  "properties": {
+    "connectionReferences": {
+      "shared_commondataserviceforapps": {
+        "runtimeSource": "embedded",
+        "connection": {
+          "connectionReferenceLogicalName": "ya_shareddataverse_nishiogi"
+        },
+        "api": {
+          "name": "shared_commondataserviceforapps"
+        }
+      },
+      "shared_teams": {
+        "runtimeSource": "embedded",
+        "connection": {
+          "connectionReferenceLogicalName": "ya_sharedteams_be2d3"
+        },
+        "api": {
+          "name": "shared_teams"
+        }
+      }
+    },
+    "definition": {
+      "$schema": "https://schema.management.azure.com/providers/Microsoft.Logic/schemas/2016-06-01/workflowdefinition.json#",
+      "contentVersion": "1.0.0.0",
+      "parameters": {
+        "$connections": {
+          "defaultValue": {},
+          "type": "Object"
+        },
+        "$authentication": {
+          "defaultValue": {},
+          "type": "SecureObject"
+        },
+        "Nishiogi 管理者のメール (ya_nishiogi_adminmail)": {
+          "defaultValue": "なし",
+          "type": "String",
+          "metadata": {
+            "schemaName": "ya_nishiogi_adminmail",
+            "description": "フローが失敗したときの Teams の通知の宛先。「なし」にすると通知しない"
+          }
+        }
+      },
+      "triggers": {
+        "Recurrence": {
+          "recurrence": {
+            "frequency": "Day",
+            "interval": 1,
+            "timeZone": "Tokyo Standard Time",
+            "schedule": {
+              "hours": [
+                "10"
+              ],
+              "minutes": [
+                0
+              ]
+            }
+          },
+          "type": "Recurrence"
+        }
+      },
+      "actions": {
+        "Nishiogiの処理": {
+          "runAfter": {},
+          "type": "Scope",
+          "actions": {
+            "今日": {
+              "runAfter": {},
+              "type": "Compose",
+              "inputs": "@formatDateTime(convertTimeZone(utcNow(), 'UTC', 'Tokyo Standard Time'), 'yyyy-MM-dd')"
+            },
+            "期限が来た項目を一覧にする": {
+              "runAfter": {
+                "今日": [
+                  "Succeeded"
+                ]
+              },
+              "type": "OpenApiConnection",
+              "inputs": {
+                "host": {
+                  "connectionName": "shared_commondataserviceforapps",
+                  "operationId": "ListRecords",
+                  "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+                },
+                "parameters": {
+                  "entityName": "ya_items",
+                  "$select": "ya_itemid,ya_name,ya_duedate,_ownerid_value",
+                  "$filter": "statecode eq 0 and ya_finishedon eq null and ya_duedate le @{outputs('今日')}",
+                  "$orderby": "ya_duedate asc"
+                },
+                "authentication": "@parameters('$authentication')"
+              },
+              "runtimeConfiguration": {
+                "paginationPolicy": {
+                  "minimumItemCount": 100000
+                }
+              }
+            },
+            "所有者を取り出す": {
+              "runAfter": {
+                "期限が来た項目を一覧にする": [
+                  "Succeeded"
+                ]
+              },
+              "type": "Select",
+              "inputs": {
+                "from": "@outputs('期限が来た項目を一覧にする')?['body/value']",
+                "select": "@item()?['_ownerid_value']"
+              }
+            },
+            "所有者ごとに": {
+              "runAfter": {
+                "所有者を取り出す": [
+                  "Succeeded"
+                ]
+              },
+              "type": "Foreach",
+              "foreach": "@union(body('所有者を取り出す'), body('所有者を取り出す'))",
+              "runtimeConfiguration": {
+                "concurrency": {
+                  "repetitions": 1
+                }
+              },
+              "actions": {
+                "所有者のユーザー": {
+                  "runAfter": {},
+                  "type": "OpenApiConnection",
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_commondataserviceforapps",
+                      "operationId": "ListRecords",
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_commondataserviceforapps"
+                    },
+                    "parameters": {
+                      "entityName": "systemusers",
+                      "$select": "domainname",
+                      "$filter": "systemuserid eq @{items('所有者ごとに')} and isdisabled eq false"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  },
+                  "description": "所有者がチームのとき、またはユーザーが無効のときは 0 件になる"
+                },
+                "ユーザーがいるとき": {
+                  "runAfter": {
+                    "所有者のユーザー": [
+                      "Succeeded"
+                    ]
+                  },
+                  "type": "If",
+                  "expression": {
+                    "greater": [
+                      "@length(outputs('所有者のユーザー')?['body/value'])",
+                      0
+                    ]
+                  },
+                  "actions": {
+                    "所有者の項目": {
+                      "runAfter": {},
+                      "type": "Query",
+                      "inputs": {
+                        "from": "@outputs('期限が来た項目を一覧にする')?['body/value']",
+                        "where": "@equals(item()?['_ownerid_value'], items('所有者ごとに'))"
+                      }
+                    },
+                    "箇条書きにする": {
+                      "runAfter": {
+                        "所有者の項目": [
+                          "Succeeded"
+                        ]
+                      },
+                      "type": "Select",
+                      "inputs": {
+                        "from": "@body('所有者の項目')",
+                        "select": "@concat('<li>', replace(replace(replace(coalesce(item()?['ya_name'], '（名前なし）'), '&', '&amp;'), '<', '&lt;'), '>', '&gt;'), '（', if(less(item()?['ya_duedate'], outputs('今日')), concat('期限切れ: ', item()?['ya_duedate']), '今日が期限'), '）</li>')"
+                      }
+                    },
+                    "チャットでメッセージを投稿する": {
+                      "runAfter": {
+                        "箇条書きにする": [
+                          "Succeeded"
+                        ]
+                      },
+                      "type": "OpenApiConnection",
+                      "inputs": {
+                        "host": {
+                          "connectionName": "shared_teams",
+                          "operationId": "PostMessageToConversation",
+                          "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                        },
+                        "parameters": {
+                          "poster": "Flow bot",
+                          "location": "Chat with Flow bot",
+                          "body/recipient": "@{first(outputs('所有者のユーザー')?['body/value'])?['domainname']}",
+                          "body/messageBody": "<p>期限が来た項目が @{length(body('所有者の項目'))} 件あります。</p><ul>@{join(body('箇条書きにする'), '')}</ul>"
+                        },
+                        "authentication": "@parameters('$authentication')"
+                      }
+                    }
+                  },
+                  "else": {
+                    "actions": {}
+                  }
+                }
+              }
+            }
+          }
+        },
+        "失敗したときの処理": {
+          "runAfter": {
+            "Nishiogiの処理": [
+              "Failed",
+              "TimedOut"
+            ]
+          },
+          "type": "Scope",
+          "actions": {
+            "管理者のメールがあるとき": {
+              "runAfter": {},
+              "type": "If",
+              "expression": {
+                "contains": [
+                  "@parameters('Nishiogi 管理者のメール (ya_nishiogi_adminmail)')",
+                  "@@"
+                ]
+              },
+              "actions": {
+                "管理者に通知する": {
+                  "runAfter": {},
+                  "type": "OpenApiConnection",
+                  "inputs": {
+                    "host": {
+                      "connectionName": "shared_teams",
+                      "operationId": "PostMessageToConversation",
+                      "apiId": "/providers/Microsoft.PowerApps/apis/shared_teams"
+                    },
+                    "parameters": {
+                      "poster": "Flow bot",
+                      "location": "Chat with Flow bot",
+                      "body/recipient": "@{parameters('Nishiogi 管理者のメール (ya_nishiogi_adminmail)')};",
+                      "body/messageBody": "<p>[Nishiogi] 期限の通知に失敗しました。</p><p>フロー「Nishiogi」の実行に失敗しました。</p><p><a href=\"https://make.powerautomate.com/environments/@{workflow()?['tags']?['environmentName']}/flows/@{workflow()?['name']}/runs/@{workflow()?['run']?['name']}\">実行の詳細</a></p>"
+                    },
+                    "authentication": "@parameters('$authentication')"
+                  }
+                }
+              },
+              "else": {
+                "actions": {}
+              }
+            },
+            "失敗で終了する": {
+              "runAfter": {
+                "管理者のメールがあるとき": [
+                  "Succeeded",
+                  "Failed",
+                  "TimedOut",
+                  "Skipped"
+                ]
+              },
+              "type": "Terminate",
+              "inputs": {
+                "runStatus": "Failed",
+                "runError": {
+                  "message": "期限の通知に失敗しました。"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "templateName": null
+  },
+  "schemaVersion": "1.0.0.0"
+}
